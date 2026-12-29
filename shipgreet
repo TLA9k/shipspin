@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""shipgreet: live shipspin animation in the fastfetch logo slot.
+
+Draws the ship in a fixed-width left column, prints fastfetch's own text
+output once to the right of it, then keeps repainting only the ship's
+column block for a few seconds (mirrors shipspin's own inline redraw
+trick: move up N-1 rows + carriage return, then print a fresh frame).
+"""
+import importlib.machinery
+import importlib.util
+import os
+import random
+import select
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+SHIP_W = 24
+GAP = 3
+FPS = 30.0
+FALLBACK_SECONDS = 3.0  # used only if stdin isn't a real tty (can't detect a keypress)
+
+_ship_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "shipspin")
+_loader = importlib.machinery.SourceFileLoader("shipspin", _ship_path)
+spec = importlib.util.spec_from_file_location("shipspin", _ship_path, loader=_loader)
+ss = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ss)
+
+
+def main():
+    result = subprocess.run(["fastfetch", "--logo-type", "none"], capture_output=True, text=True)
+    lines = result.stdout.splitlines()
+
+    H = max(10, len(lines))
+    text_col = SHIP_W + GAP
+
+    ship = ss.build_ship()
+    extent = ss.measure(ship)
+    spin = 0.9
+    K = ss.fit(extent, SHIP_W, H)
+    stars = ss.make_stars(SHIP_W, H, random.Random(7))
+
+    out = sys.stdout
+    out.write("\x1b[?25l")                       # hide cursor
+    out.write("\n" * (H - 1))                     # reserve vertical space
+
+    out.write(f"\x1b[{H - 1}A\r")                  # -> top-left of the block
+    for r in range(H):
+        line = lines[r] if r < len(lines) else ""
+        out.write(f"\x1b[{text_col}C{line}")
+        if r < H - 1:
+            out.write("\r\n")
+    # cursor now at row (H-1) of the block, wherever the last line ended
+
+    t0 = time.monotonic()
+    frame_time = 1.0 / FPS
+
+    is_tty = sys.stdin.isatty()
+    old_settings = None
+    if is_tty:
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+
+    try:
+        while True:
+            start = time.monotonic()
+            t = start - t0
+            frame = ss.to_ansi(ss.render(ship, SHIP_W, H, t, spin, stars, K), SHIP_W, H)
+            out.write(f"\x1b[{H - 1}A\r" + frame)
+            out.flush()
+
+            if is_tty:
+                remaining = max(0.0, frame_time - (time.monotonic() - start))
+                ready, _, _ = select.select([sys.stdin], [], [], remaining)
+                if ready:
+                    break  # any keypress stops the animation; char stays buffered for the shell
+            else:
+                # no tty to watch for a keypress on (e.g. piped output) - just run once and stop
+                if start - t0 >= FALLBACK_SECONDS:
+                    break
+                time.sleep(max(0.0, frame_time - (time.monotonic() - start)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_settings is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        out.write("\x1b[0m\x1b[?25h\r\n")
+        out.flush()
+
+
+if __name__ == "__main__":
+    main()

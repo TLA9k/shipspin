@@ -1,0 +1,733 @@
+#!/usr/bin/env python3
+"""shipspin: a low-poly, PS2-era anti-grav racer swaying in your terminal.
+
+Pure Python 3, no dependencies. Wants a truecolor terminal (kitty, foot,
+Alacritty, WezTerm, Konsole and friends all qualify).
+
+Usage
+  shipspin                             fullscreen, any key (or Ctrl+C) quits
+  shipspin --inline 18 --seconds 3     3 second greeting in an 18-row block
+  shipspin --still                     print a single frame and exit
+  shipspin --full-spin                 spin all the way round instead of swaying
+  shipspin --model compact             force the chunky small-size model
+
+v2 changes: orange wingtip rockets, a texture per part (==== wings, 000
+canopy, ##@ rockets, ||| fins) so parts read even when tiny, a camera that
+looks down ~50 deg, and a sway between the two front three-quarter views
+(it never goes side-on, which is where the silhouette collapsed). Two
+models are built: the detailed one for big windows and a chunkier one that
+kicks in automatically when the ship is drawn small, like the fastfetch
+slot. Rendering is 2x4 subsamples per cell; set EDGE_MAX_COVER > 0 to also
+get shape-matched outline glyphs (_ / \\ |) on the silhouette.
+"""
+
+import argparse
+import math
+import os
+import random
+import select
+import shutil
+import sys
+import time
+
+try:
+    import termios
+    import tty
+except ImportError:  # no Unix terminal: keys just won't quit early
+    termios = tty = None
+
+
+# ----------------------------------------------------------------- palette --
+
+MATERIALS = {
+    #           base RGB          specular
+    "hull":    ((150, 70, 235), 0.55),
+    "wing":    ((118, 58, 210), 0.40),   # a shade darker so the three hulls separate
+    "fin":     ((205, 120, 255), 0.50),
+    "glass":   ((95, 215, 255), 0.95),
+    "rocket":  ((255, 122, 24), 0.60),   # orange wingtip rocket pods
+    "tip":     ((255, 196, 72), 0.75),   # hotter orange nose cones
+    "engine":  ((255, 150, 235), 0.0),   # emissive: main engine glow
+    "burner":  ((255, 214, 120), 0.0),   # emissive: rocket nozzle glow
+}
+EMISSIVE = {"engine", "burner"}
+FILL_TINT = (45, 30, 120)             # cool blue-violet bounce light
+
+# exhaust colour ramps, hot (at the nozzle) to cold (end of the trail)
+EXHAUST_MAIN = ((255, 190, 245), (90, 35, 150))
+EXHAUST_ROCKET = ((255, 236, 160), (150, 40, 24))
+EXHAUST_RAMP = "@%#*+=-:."            # hot to cold
+
+INTERIOR_RAMP = ":=+*#%@"             # solid cells, dark to bright (fallback)
+MAT_RAMPS = {                         # each part gets its own texture, dark to bright
+    "hull": "+*#%@",
+    "wing": ":-==",
+    "fin": "|||",
+    "glass": "oO0",
+    "rocket": "=##@",
+    "tip": "*##@",
+}
+EMISSIVE_RAMP = "%#@"
+EDGE_BOOST = 1.12                     # outlines a touch brighter than the fill
+MAT_TEXTURES = True                   # per-part glyph ramps (MAT_RAMPS)
+OUTLINE_PARTS = False                 # also outline parts in front of other parts
+EDGE_MAX_COVER = 0                    # >0: silhouette cells this sparse get outline glyphs (_ / \\ |)
+
+ASPECT = 0.5                          # a terminal cell is ~twice as tall as wide
+SX, SY = 2, 4                         # subsamples per cell (square subpixels)
+CAM_DIST = 4.0                        # camera distance, in ship radii
+TILT = 0.86                           # camera looks down ~50 deg so the tri-hull layout shows
+STAR_DENSITY = 0.008
+STILL_YAW = 2.45                      # pose used by --still: front three-quarter view
+COMPACT_BELOW_K = 95                  # auto model: below this zoom use the chunky model
+
+YAW_CENTER = math.pi                  # nose toward the camera
+YAW_AMPLITUDE = 0.7                   # sway between the two front three-quarter views, never side-on
+FULL_SPIN = False                     # --full-spin turns the old all-the-way-round spin back on
+MODEL = "auto"                        # auto | full | compact
+
+
+# ------------------------------------------------------------- vector bits --
+
+def sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def norm(a):
+    length = math.sqrt(dot(a, a)) or 1.0
+    return (a[0] / length, a[1] / length, a[2] / length)
+
+
+def matmul(A, B):
+    return tuple(tuple(sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3))
+                 for i in range(3))
+
+
+def apply(M, v):
+    return (M[0][0] * v[0] + M[0][1] * v[1] + M[0][2] * v[2],
+            M[1][0] * v[0] + M[1][1] * v[1] + M[1][2] * v[2],
+            M[2][0] * v[0] + M[2][1] * v[1] + M[2][2] * v[2])
+
+
+LIGHT = norm((-0.45, 0.75, -0.55))   # key light, upper left, camera side
+FILL = norm((0.7, -0.35, -0.45))     # bounce light, lower right
+
+
+# ------------------------------------------------------------ mesh building --
+
+class Mesh:
+    def __init__(self):
+        self.verts = []
+        self.faces = []       # (i, j, k, material, part)
+        self.emitters = []    # (x, y, z, radius, particle count, colour ramp)
+        self.parts = 0
+
+    def add(self, verts, tris):
+        """Add a convex part, flipping triangles so every normal faces out."""
+        base = len(self.verts)
+        n = len(verts)
+        part = self.parts
+        self.parts += 1
+        centre = tuple(sum(v[i] for v in verts) / n for i in range(3))
+        for a, b, c, mat in tris:
+            A, B, C = verts[a], verts[b], verts[c]
+            nrm = cross(sub(B, A), sub(C, A))
+            if dot(nrm, nrm) < 1e-12:
+                continue
+            mid = tuple((A[i] + B[i] + C[i]) / 3 for i in range(3))
+            if dot(nrm, sub(mid, centre)) < 0:
+                b, c = c, b
+            self.faces.append((base + a, base + b, base + c, mat, part))
+        self.verts.extend(verts)
+
+    def normalise(self):
+        """Centre on the origin and scale to radius 1."""
+        xs, ys, zs = zip(*self.verts)
+        c = ((max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2, (max(zs) + min(zs)) / 2)
+        r = max(math.sqrt(dot(sub(v, c), sub(v, c))) for v in self.verts)
+        self.verts = [tuple((v[i] - c[i]) / r for i in range(3)) for v in self.verts]
+        self.emitters = [((x - c[0]) / r, (y - c[1]) / r, (z - c[2]) / r, rad / r, count, ramp)
+                         for x, y, z, rad, count, ramp in self.emitters]
+        self.scale = 1.0 / r
+        self.normals = [norm(cross(sub(self.verts[j], self.verts[i]),
+                                   sub(self.verts[k], self.verts[i])))
+                        for i, j, k, _, _ in self.faces]
+        self.face_part = [f[4] for f in self.faces]
+        return self
+
+
+class Ship:
+    """Both models, plus the rule for picking one at a given zoom."""
+
+    def __init__(self, full, compact):
+        self.full, self.compact = full, compact
+        self.lods = (full, compact)
+        self.verts = full.verts            # kept for anything that pokes at ship.verts
+
+    def pick(self, K):
+        if MODEL == "full":
+            return self.full
+        if MODEL == "compact":
+            return self.compact
+        return self.compact if K < COMPACT_BELOW_K else self.full
+
+
+def loft(rings, mat, front=None, back=None):
+    """Skin a list of equal-size cross-section rings, capping both ends."""
+    m = len(rings[0])
+    verts = [p for ring in rings for p in ring]
+    tris = []
+    for r in range(len(rings) - 1):
+        for k in range(m):
+            a, b = r * m + k, r * m + (k + 1) % m
+            tris.append((a, b, b + m, mat))
+            tris.append((a, b + m, a + m, mat))
+    last = (len(rings) - 1) * m
+    for k in range(1, m - 1):
+        tris.append((0, k, k + 1, front or mat))
+        tris.append((last, last + k, last + k + 1, back or mat))
+    return verts, tris
+
+
+def slab(outline, thickness, axis, mat):
+    """Extrude a flat convex outline into a thin plate (wings, fins)."""
+    h = thickness / 2
+    top = [(p[0] + axis[0] * h, p[1] + axis[1] * h, p[2] + axis[2] * h) for p in outline]
+    bot = [(p[0] - axis[0] * h, p[1] - axis[1] * h, p[2] - axis[2] * h) for p in outline]
+    m = len(outline)
+    tris = []
+    for k in range(1, m - 1):
+        tris.append((0, k, k + 1, mat))
+        tris.append((m, m + k, m + k + 1, mat))
+    for k in range(m):
+        a, b = k, (k + 1) % m
+        tris.append((a, b, m + b, mat))
+        tris.append((a, m + b, m + a, mat))
+    return top + bot, tris
+
+
+def hexring(z, w, h, y=0.0, belly=0.6):
+    """Flattened hexagon cross-section, wider than tall."""
+    return [(w, y, z), (w * 0.5, y + h, z), (-w * 0.5, y + h, z),
+            (-w, y, z), (-w * 0.5, y - h * belly, z), (w * 0.5, y - h * belly, z)]
+
+
+def ngon(z, r, x=0.0, y=0.0, n=8, squash=0.85):
+    """Slightly squashed octagon, flat on top, for the rocket pods."""
+    return [(x + r * math.cos((k + 0.5) * 2 * math.pi / n),
+             y + r * squash * math.sin((k + 0.5) * 2 * math.pi / n), z)
+            for k in range(n)]
+
+
+def canopy_ring(z, w, h, base):
+    return [(w, base, z), (w * 0.6, base + h, z), (-w * 0.6, base + h, z), (-w, base, z)]
+
+
+def build_full():
+    """The detailed model, for big windows."""
+    s = Mesh()
+    s.add(*loft([hexring(3.3, 0.06, 0.04),
+                 hexring(2.2, 0.42, 0.22),
+                 hexring(0.6, 0.62, 0.36),
+                 hexring(-1.4, 0.58, 0.34),
+                 hexring(-2.3, 0.42, 0.26)], "hull", back="engine"))
+    s.add(*loft([canopy_ring(1.7, 0.08, 0.04, 0.24),
+                 canopy_ring(0.9, 0.24, 0.20, 0.30),
+                 canopy_ring(-0.2, 0.22, 0.18, 0.32),
+                 canopy_ring(-0.9, 0.12, 0.05, 0.32)], "glass"))
+    for side in (1, -1):
+        px = 2.45 * side
+        s.add(*slab([(0.45 * side, 0.02, 0.9), (2.3 * side, -0.06, -0.3),
+                     (2.3 * side, -0.06, -1.5), (0.45 * side, 0.02, -1.7)],
+                    0.09, (0, 1, 0), "wing"))
+        # orange rocket: hot nose cone, then the body with a glowing nozzle
+        s.add(*loft([ngon(2.1, 0.06, px, -0.02),
+                     ngon(1.3, 0.30, px, -0.02)], "tip"))
+        s.add(*loft([ngon(1.3, 0.30, px, -0.02),
+                     ngon(-0.6, 0.38, px, -0.02),
+                     ngon(-1.9, 0.36, px, -0.02),
+                     ngon(-2.4, 0.28, px, -0.02)], "rocket", back="burner"))
+        s.add(*slab([(px, 0.22, -0.6), (px, 0.9, -1.65),
+                     (px, 0.9, -2.1), (px, 0.22, -2.15)],
+                    0.07, (1, 0, 0), "fin"))
+        s.emitters.append((px, -0.02, -2.45, 0.17, 22, EXHAUST_ROCKET))
+    s.emitters.append((0.0, 0.0, -2.35, 0.2, 16, EXHAUST_MAIN))
+    return s.normalise()
+
+
+def build_compact():
+    """Chunky version for small windows: shorter, fatter rockets, bigger canopy,
+    broad wings and a clear gap between the three hulls."""
+    s = Mesh()
+    s.add(*loft([hexring(2.5, 0.10, 0.06),
+                 hexring(1.5, 0.52, 0.30),
+                 hexring(0.1, 0.70, 0.42),
+                 hexring(-1.5, 0.62, 0.38),
+                 hexring(-2.1, 0.50, 0.30)], "hull", back="engine"))
+    s.add(*loft([canopy_ring(1.3, 0.14, 0.05, 0.27),
+                 canopy_ring(0.6, 0.38, 0.28, 0.32),
+                 canopy_ring(-0.5, 0.34, 0.26, 0.36),
+                 canopy_ring(-1.1, 0.16, 0.06, 0.36)], "glass"))
+    for side in (1, -1):
+        px = 2.2 * side
+        s.add(*slab([(0.6 * side, 0.02, 0.8), (1.8 * side, -0.04, 0.1),
+                     (1.8 * side, -0.04, -1.5), (0.6 * side, 0.02, -1.8)],
+                    0.14, (0, 1, 0), "wing"))
+        s.add(*loft([ngon(2.4, 0.10, px, 0.0),
+                     ngon(1.5, 0.44, px, 0.0)], "tip"))
+        s.add(*loft([ngon(1.5, 0.44, px, 0.0),
+                     ngon(-0.4, 0.52, px, 0.0),
+                     ngon(-1.7, 0.50, px, 0.0),
+                     ngon(-2.2, 0.40, px, 0.0)], "rocket", back="burner"))
+        s.add(*slab([(px, 0.36, -0.9), (px, 0.95, -1.75),
+                     (px, 0.95, -2.15), (px, 0.36, -2.2)],
+                    0.10, (1, 0, 0), "fin"))
+        s.emitters.append((px, 0.0, -2.25, 0.26, 18, EXHAUST_ROCKET))
+    s.emitters.append((0.0, 0.0, -2.15, 0.24, 12, EXHAUST_MAIN))
+    return s.normalise()
+
+
+def build_ship():
+    return Ship(build_full(), build_compact())
+
+
+# ------------------------------------------------------------------ camera --
+
+def rotation(yaw, roll, tilt):
+    cr, sr = math.cos(roll), math.sin(roll)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    ct, st = math.cos(tilt), math.sin(tilt)
+    R = ((cr, -sr, 0.0), (sr, cr, 0.0), (0.0, 0.0, 1.0))
+    Y = ((cy, 0.0, sy), (0.0, 1.0, 0.0), (-sy, 0.0, cy))
+    T = ((1.0, 0.0, 0.0), (0.0, ct, st), (0.0, -st, ct))
+    return matmul(T, matmul(Y, R))
+
+
+def pose(t, spin, still=False):
+    if still:
+        yaw = STILL_YAW
+    elif FULL_SPIN:
+        yaw = YAW_CENTER + t * spin
+    else:
+        yaw = YAW_CENTER + YAW_AMPLITUDE * math.sin(t * spin * 0.5)
+    roll = 0.20 * math.sin(t * 1.3)          # hover banking
+    tilt = TILT + 0.06 * math.sin(t * 0.7)   # camera above, drifting
+    bob = 0.04 * math.sin(t * 2.1)
+    return rotation(yaw, roll, tilt), bob
+
+
+def measure(ship):
+    """Largest projected extent over the poses the animation actually uses."""
+    if FULL_SPIN:
+        yaws = [k * 2 * math.pi / 36 for k in range(36)]
+    else:
+        yaws = [YAW_CENTER + YAW_AMPLITUDE * math.sin(k * 2 * math.pi / 36) for k in range(36)]
+    yaws.append(STILL_YAW)
+    mx = my = 1e-6
+    for lod in getattr(ship, "lods", (ship,)):
+        for yaw in yaws:
+            for roll in (-0.2, 0.0, 0.2):
+                for tilt in (TILT - 0.06, TILT + 0.06):
+                    M = rotation(yaw, roll, tilt)
+                    for v in lod.verts:
+                        x, y, z = apply(M, v)
+                        z += CAM_DIST
+                        mx = max(mx, abs(x) / z)
+                        my = max(my, (abs(y) + 0.04) * ASPECT / z)
+    return mx, my
+
+
+def fit(extent, W, H):
+    mx, my = extent
+    return min((W / 2 - 1) / mx, (H / 2 - 0.5) / my)
+
+
+# ------------------------------------------------------------ edge glyphs --
+
+def _edge_glyph(mask):
+    """Pick an outline glyph for a cell whose 2x4 subsamples are partly covered.
+    Bits run left to right, top to bottom. None means 'treat as solid'."""
+    rows = [(mask >> (2 * r)) & 3 for r in range(4)]
+    c = bin(mask).count("1")
+    if c in (0, 8):
+        return None
+    used = [r for r in range(4) if rows[r]]
+    if all(row in (0, 3) for row in rows):            # whole rows only
+        top, bot = used[0], used[-1]
+        if bot - top + 1 != len(used):
+            return "="
+        if bot == 3:                                   # solid below: its top contour
+            return {3: "_", 2: "-"}.get(top)
+        if top == 0:                                   # solid above: its underside
+            return {0: "'", 1: "-", 2: "_"}[bot]
+        return "=" if len(used) == 2 else "-"          # a thin plate seen edge-on
+    if c == 4 and len(set(rows)) == 1:                 # exactly the left or right half
+        return "|"
+    if c == 1:
+        return "'" if mask & 0b1111 else "."
+    xs = (0.25, 0.75) * 4
+    ys = (0.25, 0.25, 0.75, 0.75, 1.25, 1.25, 1.75, 1.75)
+    bits = [i for i in range(8) if mask >> i & 1]
+    mx = sum(xs[i] for i in bits) / c - 0.5
+    my = sum(ys[i] for i in bits) / c - 1.0
+    if abs(mx) < 0.05 and abs(my) < 0.05:
+        return "+"
+    angle = math.degrees(math.atan2(abs(mx), abs(my)))   # 0 = horizontal edge
+    if angle < 30:
+        f = c / 8
+        yb = 1 - f if my > 0 else f                        # where the edge crosses
+        if yb > 0.6:
+            return "_"
+        if yb > 0.35:
+            return "-"
+        return None if my > 0 else "'"
+    if angle > 63:
+        return "|"
+    return "/" if (mx > 0) == (my > 0) else "\\"
+
+
+EDGE = [_edge_glyph(m) for m in range(256)]
+_OFFS_CACHE = {}
+
+
+# ---------------------------------------------------------------- renderer --
+
+JITTER = []
+_rng = random.Random(42)
+while len(JITTER) < 97:
+    jx, jy = _rng.uniform(-1, 1), _rng.uniform(-1, 1)
+    if jx * jx + jy * jy <= 1:
+        JITTER.append((jx, jy))
+
+
+def shade(mat, n, A, B, C, flicker):
+    """Return (luminance 0..1, r, g, b, emissive, material)."""
+    base, spec_amt = MATERIALS[mat]
+    if mat in EMISSIVE:
+        return (flicker, min(255, base[0] * flicker), min(255, base[1] * flicker),
+                min(255, base[2] * flicker), 1, mat)
+    d = max(0.0, dot(n, LIGHT))
+    f = max(0.0, dot(n, FILL))
+    view = norm((-(A[0] + B[0] + C[0]), -(A[1] + B[1] + C[1]), -(A[2] + B[2] + C[2])))
+    half = norm((LIGHT[0] + view[0], LIGHT[1] + view[1], LIGHT[2] + view[2]))
+    s = max(0.0, dot(n, half)) ** 24 * spec_amt
+    lum = min(1.0, 0.12 + 0.78 * d + 0.18 * f + 0.6 * s)
+    k = 0.30 + 0.80 * d
+    return (lum,
+            min(255, base[0] * k + FILL_TINT[0] * f + 255 * s),
+            min(255, base[1] * k + FILL_TINT[1] * f + 235 * s),
+            min(255, base[2] * k + FILL_TINT[2] * f + 255 * s), 0, mat)
+
+
+def raster(p0, p1, p2, W, H, zbuf, fbuf, face):
+    """Fill one screen-space triangle with a z-test, a whole span at a time."""
+    x0, y0, z0 = p0
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area < 0:
+        x1, y1, z1, x2, y2, z2 = x2, y2, z2, x1, y1, z1
+        area = -area
+    if area < 1e-9:
+        return
+    edges = []
+    for ax, ay, bx, by in ((x1, y1, x2, y2), (x2, y2, x0, y0), (x0, y0, x1, y1)):
+        edges.append((ay - by, bx - ax, (by - ay) * ax - (bx - ax) * ay))
+    (a0, b0, c0), (a1, b1, c1), (a2, b2, c2) = edges
+    za = (a0 * z0 + a1 * z1 + a2 * z2) / area
+    zb = (b0 * z0 + b1 * z1 + b2 * z2) / area
+    zc = (c0 * z0 + c1 * z1 + c2 * z2) / area
+    ymin = max(0, math.ceil(min(y0, y1, y2) - 0.5))
+    ymax = min(H - 1, math.floor(max(y0, y1, y2) - 0.5))
+    xmin = max(0, math.ceil(min(x0, x1, x2) - 0.5))
+    xmax = min(W - 1, math.floor(max(x0, x1, x2) - 0.5))
+    for py in range(ymin, ymax + 1):
+        cy = py + 0.5
+        lo, hi = xmin, xmax
+        empty = False
+        for a, b, c in edges:
+            k = b * cy + c
+            if a > 0:
+                v = math.ceil(-k / a - 0.5)
+                if v > lo:
+                    lo = v
+            elif a < 0:
+                v = math.floor(-k / a - 0.5)
+                if v < hi:
+                    hi = v
+            elif k < 0:
+                empty = True
+                break
+        if empty or lo > hi:
+            continue
+        row = py * W
+        z = za * (lo + 0.5) + zb * cy + zc
+        for i in range(row + lo, row + hi + 1):
+            if z > zbuf[i]:
+                zbuf[i] = z
+                fbuf[i] = face
+            z += za
+
+
+def make_stars(W, H, rng):
+    return [(rng.uniform(0, W), rng.randrange(H), rng.uniform(2, 30), rng.uniform(0.6, 1.0))
+            for _ in range(int(W * H * STAR_DENSITY))]
+
+
+def resolve(W, H, SW, zbuf, fbuf, shades, face_part, box, flicker):
+    """Collapse the subsample buffer into one glyph + colour per cell."""
+    cells = [None] * (W * H)
+    depth = [0.0] * (W * H)
+    offs = _OFFS_CACHE.get(SW)
+    if offs is None:
+        offs = _OFFS_CACHE[SW] = tuple(r * SW + c for r in range(SY) for c in range(SX))
+    bits = tuple(1 << b for b in range(len(offs)))
+    x0, x1, y0, y1 = box
+    for cy in range(y0, y1):
+        rowbase = cy * SY * SW
+        for cx in range(x0, x1):
+            base = rowbase + cx * SX
+            covered = 0
+            parts = {}
+            for b, o in zip(bits, offs):
+                f = fbuf[base + o]
+                if f < 0:
+                    continue
+                covered |= b
+                s = shades[f]
+                z = zbuf[base + o]
+                e = parts.get(face_part[f])
+                if e is None:
+                    parts[face_part[f]] = [b, z, 1, s[1], s[2], s[3], s[0], s[4], s[5]]
+                else:
+                    e[0] |= b
+                    e[1] += z
+                    e[2] += 1
+                    e[3] += s[1]
+                    e[4] += s[2]
+                    e[5] += s[3]
+                    e[6] += s[0]
+                    e[7] += s[4]
+            if not covered:
+                continue
+            if len(parts) == 1:
+                (fp,) = parts.values()
+            else:
+                fp = max(parts.values(), key=lambda e: e[1] / e[2])
+            n = fp[2]
+            ci = cy * W + cx
+            depth[ci] = fp[1] / n
+            ncov = bin(covered).count("1")
+            if covered != 255:
+                ch = EDGE[covered] if ncov <= EDGE_MAX_COVER else None   # silhouette
+            elif OUTLINE_PARTS and len(parts) > 1 and n < 6:
+                ch = EDGE[fp[0]]              # a part's outline over the one behind it
+            else:
+                ch = None
+            r, g, bl = fp[3] / n, fp[4] / n, fp[5] / n
+            if ch is None:
+                if fp[7] * 2 > n:
+                    ch = EMISSIVE_RAMP[min(2, int((flicker - 0.7) * 10))]
+                else:
+                    ramp = MAT_RAMPS.get(fp[8], INTERIOR_RAMP) if MAT_TEXTURES else INTERIOR_RAMP
+                    ch = ramp[int(fp[6] / n * (len(ramp) - 1) + 0.5)]
+            else:
+                r, g, bl = r * EDGE_BOOST, g * EDGE_BOOST, bl * EDGE_BOOST
+            cells[ci] = (ch, min(255, int(r)), min(255, int(g)), min(255, int(bl)))
+    return cells, depth
+
+
+def render(ship, W, H, t, spin, stars, K, still=False):
+    lod = ship.pick(K) if hasattr(ship, "pick") else ship
+    M, bob = pose(t, spin, still)
+    SW, SH = W * SX, H * SY
+    kx, ky = K * SX, K * ASPECT * SY
+    ox, oy = W / 2 * SX, H / 2 * SY
+
+    cam, proj = [], []
+    for v in lod.verts:
+        x, y, z = apply(M, v)
+        y += bob
+        z += CAM_DIST
+        cam.append((x, y, z))
+        proj.append((ox + x * kx / z, oy - y * ky / z, 1.0 / z))
+
+    zbuf = [0.0] * (SW * SH)
+    fbuf = [-1] * (SW * SH)
+    shades = [None] * len(lod.faces)
+    flicker = 0.85 + 0.15 * math.sin(t * 41.0) * math.sin(t * 17.0)
+    for fi, ((i, j, k, mat, _), n) in enumerate(zip(lod.faces, lod.normals)):
+        A = cam[i]
+        n = apply(M, n)
+        if dot(n, A) >= 0:
+            continue  # facing away from the camera
+        shades[fi] = shade(mat, n, A, cam[j], cam[k], flicker)
+        raster(proj[i], proj[j], proj[k], SW, SH, zbuf, fbuf, fi)
+
+    xs = [p[0] for p in proj]
+    ys = [p[1] for p in proj]
+    box = (max(0, int(min(xs) // SX) - 1), min(W, int(max(xs) // SX) + 2),
+           max(0, int(min(ys) // SY) - 1), min(H, int(max(ys) // SY) + 2))
+    cells, depth = resolve(W, H, SW, zbuf, fbuf, shades, lod.face_part, box, flicker)
+
+    # engine exhaust: particles streaming back from each nozzle
+    cx, cy = W / 2, H / 2
+    trail = 1.5 * lod.scale
+    for e, (ex, ey, ez, rad, count, (hot, cold)) in enumerate(lod.emitters):
+        for p in range(count):
+            u = p / count + t * 1.6 + e * 0.37
+            phase = u % 1.0
+            jx, jy = JITTER[(p * 7 + int(u) * 13 + e * 31) % len(JITTER)]
+            spread = rad * (1.0 - 0.6 * phase)
+            x, y, z = apply(M, (ex + jx * spread, ey + jy * spread, ez - phase * trail))
+            y += bob
+            z += CAM_DIST
+            sx, sy = int(cx + x * K / z), int(cy - y * K * ASPECT / z)
+            if 0 <= sx < W and 0 <= sy < H:
+                idx = sy * W + sx
+                if 1.0 / z > depth[idx]:
+                    heat = (1.0 - phase) ** 1.3
+                    depth[idx] = 1.0 / z
+                    cells[idx] = (
+                        EXHAUST_RAMP[min(len(EXHAUST_RAMP) - 1, int(phase * len(EXHAUST_RAMP)))],
+                        int(cold[0] + (hot[0] - cold[0]) * heat),
+                        int(cold[1] + (hot[1] - cold[1]) * heat),
+                        int(cold[2] + (hot[2] - cold[2]) * heat))
+
+    # speed-line starfield behind everything
+    for x0, y, speed, bright in stars:
+        x = int((x0 - t * speed) % W)
+        length = 1 if speed < 12 else (2 if speed < 22 else 3)
+        glyph = ("." if length == 1 else "-",
+                 int(80 * bright), int(65 * bright), int(125 * bright))
+        for l in range(length):
+            idx = y * W + (x + l) % W
+            if cells[idx] is None:
+                cells[idx] = glyph
+    return cells
+
+
+def to_ansi(cells, W, H):
+    out = []
+    last = None
+    for y in range(H):
+        for g in cells[y * W:(y + 1) * W]:
+            if g is None:
+                out.append(" ")
+                continue
+            ch, r, gr, b = g
+            if (r, gr, b) != last:
+                out.append(f"\x1b[38;2;{r};{gr};{b}m")
+                last = (r, gr, b)
+            out.append(ch)
+        if y < H - 1:
+            out.append("\n")
+    return "".join(out)
+
+
+# -------------------------------------------------------------------- main --
+
+def key_pressed(fd, timeout):
+    if fd is None:
+        time.sleep(timeout)
+        return False
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if ready:
+        os.read(fd, 1024)  # swallow it so it doesn't leak into the prompt
+        return True
+    return False
+
+
+def run(ship, extent, spin, args):
+    out = sys.stdout
+    fd = old = None
+    if termios and sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    rng = random.Random()
+    frame_time = 1.0 / max(1.0, args.fps)
+    cols, lines = shutil.get_terminal_size((80, 24))
+    inline_h = max(6, min(args.inline, lines - 1)) if args.inline else None
+    size = stars = K = None
+    try:
+        out.write("\x1b[?25l")
+        if inline_h:
+            out.write("\n" * (inline_h - 1))
+        else:
+            out.write("\x1b[?1049h\x1b[2J")
+        t0 = time.monotonic()
+        while True:
+            start = time.monotonic()
+            t = start - t0
+            if args.seconds is not None and t >= args.seconds:
+                break
+            cols, lines = shutil.get_terminal_size((80, 24))
+            W, H = max(20, cols - 1), (inline_h or lines)
+            if (W, H) != size:
+                size = (W, H)
+                K = fit(extent, W, H)
+                stars = [] if args.no_stars else make_stars(W, H, rng)
+                if not inline_h:
+                    out.write("\x1b[2J")
+            frame = to_ansi(render(ship, W, H, t, spin, stars, K), W, H)
+            out.write((f"\x1b[{H - 1}A\r" if inline_h else "\x1b[H") + frame)
+            out.flush()
+            if key_pressed(fd, max(0.0, frame_time - (time.monotonic() - start))):
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        out.write("\x1b[0m\x1b[?25h" + ("\n" if inline_h else "\x1b[?1049l"))
+        out.flush()
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def main():
+    global FULL_SPIN, MODEL
+    ap = argparse.ArgumentParser(description="Sway a low-poly anti-grav racer in your terminal.")
+    ap.add_argument("--inline", type=int, metavar="ROWS",
+                    help="draw in a ROWS-tall block under the cursor instead of fullscreen")
+    ap.add_argument("--seconds", type=float,
+                    help="stop after this many seconds (default: until a key is pressed)")
+    ap.add_argument("--still", action="store_true", help="print one frame and exit")
+    ap.add_argument("--speed", type=float, default=1.0, help="animation speed multiplier")
+    ap.add_argument("--fps", type=float, default=30.0, help="frame rate cap (default 30)")
+    ap.add_argument("--no-stars", action="store_true", help="no speed lines in the background")
+    ap.add_argument("--full-spin", action="store_true",
+                    help="spin all the way round instead of swaying")
+    ap.add_argument("--model", choices=("auto", "full", "compact"), default="auto",
+                    help="which ship model to draw (auto picks by size)")
+    args = ap.parse_args()
+    FULL_SPIN = args.full_spin
+    MODEL = args.model
+
+    ship = build_ship()
+    extent = measure(ship)
+    spin = 0.9 * args.speed
+
+    if args.still:
+        cols, lines = shutil.get_terminal_size((80, 24))
+        W, H = max(20, cols - 1), max(6, min(args.inline or 20, lines - 1))
+        stars = [] if args.no_stars else make_stars(W, H, random.Random(7))
+        frame = to_ansi(render(ship, W, H, 0.0, 0.9, stars, fit(extent, W, H), still=True),
+                        W, H)
+        sys.stdout.write(frame + "\x1b[0m\n")
+        return
+
+    run(ship, extent, spin, args)
+
+
+if __name__ == "__main__":
+    main()
