@@ -48,3 +48,5 @@ when a terminal opens. Keep both files in the same folder.
 - **A texture per part.** Wings, canopy, rockets and fins use different characters, so they stay readable when tiny.
 - **It never turns side-on by default.** From the side the shape became unreadable, so it sways between two good angles.
 - **It cleans up after itself.** The cursor and terminal settings are restored when it stops, also after Ctrl+C.
+
+Made by JT.
